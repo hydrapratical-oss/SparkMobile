@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Spark Mobile</string>
+    <string name="accessibility_desc">Lets Spark Mobile read UI elements and tap/type on screen locally.</string>
+</resources>
