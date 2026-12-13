@@ -52,14 +52,15 @@ object SparkAgentLoop {
                 append(snap.summary.take(1800))
             }
 
-            val raw = OfflineBrain.chat(operatorSystem, prompt)
-            val json = extractJson(raw)
-            val actions = json?.optJSONArray("actions") ?: JSONArray()
-            if (actions.length() == 0) {
-                onLog("[Step $step] Unclear model JSON; waiting...")
-                delay(700)
-                continue
-            }
+          val raw = OfflineBrain.chat(operatorSystem, prompt)
+         if (raw.isBlank()) {
+             return "[ERROR] Model returned an empty response. Reload qwen2.5-1.5b.gguf and try again."
+         }
+         val json = extractJson(raw)
+         val actions = json?.optJSONArray("actions") ?: JSONArray()
+         if (actions.length() == 0) {
+             return "[REPLY] $raw"
+         }
 
             val stepNotes = mutableListOf<String>()
             var finished = false
