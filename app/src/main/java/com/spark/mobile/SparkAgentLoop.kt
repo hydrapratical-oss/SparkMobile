@@ -8,29 +8,61 @@ object SparkAgentLoop {
     @Volatile
     var stopRequested: Boolean = false
 
-    private val operatorSystem = """
-        You are Spark Mobile Operator. Control Android using numbered UI elements.
-        Emit an ACTION BURST (1 to 4 actions) as strict JSON:
-        {"thought":"short","actions":[{"op":"tap_id","id":3},{"op":"type","text":"hello"}]}
-        Valid ops: tap_id(id), tap_xy(x,y), type(text), scroll_down, scroll_up, back, home, open_app(package), wait(seconds), done(reason), fail(reason).
-        Output JSON only.
+    private val actionPattern = Regex(
+        """^(please\s+|can you\s+)?(open|launch|start|tap|click|press|type|search|scroll|swipe|enable|disable|turn on|turn off|go back|go home|back|home)\b"""
+    )
+
+    private val chatSystem = """
+        You are Spark, a helpful offline AI assistant running on an Android phone.
+        Answer the user directly in short, clear, plain text.
+        Never output JSON or button actions.
     """.trimIndent()
+
+    private val operatorSystem = """
+        You control an Android phone one action at a time.
+        Use ONLY an ID listed under VALID IDS. Never guess or invent an ID.
+        Reply with ONE JSON object and nothing else.
+        Allowed formats:
+        - Tap an item: {"op":"tap_id","id":NUMBER}
+        - Type text: {"op":"type","text":"WORDS"}
+        - Scroll: {"op":"scroll_down"} or {"op":"scroll_up"}
+        - Navigate: {"op":"back"} or {"op":"home"}
+        - Open app: {"op":"open_app","package":"PACKAGE_NAME"}
+        - Wait: {"op":"wait","seconds":1}
+        - Done: {"op":"done","reason":"SHORT_RESULT"}
+        - Failed: {"op":"fail","reason":"WHY"}
+    """.trimIndent()
+
+    private fun isPhoneAction(goal: String): Boolean =
+        actionPattern.containsMatchIn(goal.trim().lowercase())
 
     suspend fun runTask(goal: String, proMode: Boolean, onLog: (String) -> Unit): String {
         stopRequested = false
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) return "Please type a message or command."
+
+        if (!isPhoneAction(cleanGoal)) {
+            onLog("[CHAT] Thinking...")
+            val reply = OfflineBrain.chat(chatSystem, cleanGoal)
+            if (reply.isBlank()) {
+                val err = "[ERROR] Model returned an empty response. Reload qwen2.5-1.5b.gguf and try again."
+                onLog(err)
+                return err
+            }
+            onLog("[SPARK] $reply")
+            return reply
+        }
+
         val svc = SparkAccessibilityService.instance
             ?: return "Accessibility Service is OFF. Enable Spark Mobile in Android Accessibility Settings first."
 
-        val maxSteps = if (proMode) 14 else 8
+        val maxSteps = if (proMode) 12 else 6
         var plan = ""
         if (proMode) {
             onLog("[PRO] Planning steps...")
             val rawPlan = OfflineBrain.chat(
-                """Return strict JSON: {"plan":["step 1","step 2"]}""",
-                buildString {
-                    appendLine("Goal: $goal")
-                    append("Write a 3-5 step Android UI plan.")
-                }
+                """Return a JSON object with a "plan" array of 2 to 4 short steps.""",
+                "Goal: $cleanGoal"
             )
             plan = extractJson(rawPlan)?.optJSONArray("plan")?.let { arr ->
                 (0 until arr.length()).joinToString(" -> ") { arr.optString(it) }
@@ -40,30 +72,50 @@ object SparkAgentLoop {
 
         val history = mutableListOf<String>()
         var verdict = "Reached max steps ($maxSteps)."
+        var consecutiveMissing = 0
 
         for (step in 1..maxSteps) {
             if (stopRequested) return "Stopped by user."
             val snap = svc.observeScreen()
-            val prompt = buildString {
-                appendLine("GOAL: $goal")
-                if (plan.isNotEmpty()) appendLine("PLAN: $plan")
-                appendLine("HISTORY: ${history.takeLast(4).joinToString(" | ").ifEmpty { "(start)" }}")
-                appendLine("SCREEN (Step $step/$maxSteps):")
-                append(snap.summary.take(1800))
+            val validIds = snap.elements.take(25).joinToString(", ") { it.id.toString() }.ifEmpty { "none" }
+            if (snap.elements.isEmpty()) {
+                onLog("[Step $step] Screen has 0 readable items (${snap.packageName}).")
             }
 
-          val raw = OfflineBrain.chat(operatorSystem, prompt)
-         if (raw.isBlank()) {
-             return "[ERROR] Model returned an empty response. Reload qwen2.5-1.5b.gguf and try again."
-         }
-         val json = extractJson(raw)
-         val actions = json?.optJSONArray("actions") ?: JSONArray()
-         if (actions.length() == 0) {
-             return "[REPLY] $raw"
-         }
+            val prompt = buildString {
+                appendLine("GOAL: $cleanGoal")
+                if (plan.isNotEmpty()) appendLine("PLAN: $plan")
+                appendLine("HISTORY: ${history.takeLast(4).joinToString(" | ").ifEmpty { "none" }}")
+                appendLine("APP: ${snap.packageName}")
+                appendLine("VALID IDS: $validIds")
+                appendLine("SCREEN:")
+                append(snap.summary.take(1600))
+            }
+
+            val raw = OfflineBrain.chat(operatorSystem, prompt)
+            if (raw.isBlank()) {
+                val err = "[ERROR] Model returned an empty response. Reload qwen2.5-1.5b.gguf and try again."
+                onLog(err)
+                return err
+            }
+
+            val json = extractJson(raw)
+            if (json == null) {
+                onLog("[SPARK] $raw")
+                return raw
+            }
+
+            val actions = json.optJSONArray("actions") ?: JSONArray().apply {
+                if (json.has("op")) put(json)
+            }
+            if (actions.length() == 0) {
+                onLog("[SPARK] $raw")
+                return raw
+            }
 
             val stepNotes = mutableListOf<String>()
             var finished = false
+            var hitMissing = false
             val elMap = snap.elements.associateBy { it.id }
 
             for (i in 0 until minOf(actions.length(), 4)) {
@@ -87,7 +139,8 @@ object SparkAgentLoop {
                             svc.tap(target.cx, target.cy)
                             stepNotes += "tap [$id] '${target.label}'"
                         } else {
-                            stepNotes += "blocked missing [$id]"
+                            stepNotes += "blocked missing [$id] (valid: $validIds)"
+                            hitMissing = true
                             break
                         }
                     }
@@ -132,6 +185,9 @@ object SparkAgentLoop {
                         delay(ms)
                         stepNotes += "wait ${ms}ms"
                     }
+                    else -> {
+                        stepNotes += "ignored op '${act.optString("op")}'"
+                    }
                 }
                 delay(400)
             }
@@ -139,7 +195,20 @@ object SparkAgentLoop {
             val line = "Step $step [${snap.packageName}]: ${stepNotes.joinToString("; ")}"
             history += line
             onLog(line)
+
             if (finished) break
+
+            if (hitMissing) {
+                consecutiveMissing++
+                if (consecutiveMissing >= 2) {
+                    verdict = "Stopped: model picked missing ID twice (valid: $validIds)."
+                    onLog(verdict)
+                    break
+                }
+            } else {
+                consecutiveMissing = 0
+            }
+
             delay(700)
         }
 
@@ -147,9 +216,9 @@ object SparkAgentLoop {
             onLog("[PRO] Auditing final screen...")
             val finalSnap = svc.observeScreen()
             val auditRaw = OfflineBrain.chat(
-                """Return strict JSON: {"pass":true,"report":"1 sentence"}""",
+                """Return a JSON object with boolean "pass" and short string "report".""",
                 buildString {
-                    appendLine("GOAL: $goal")
+                    appendLine("GOAL: $cleanGoal")
                     appendLine("HISTORY:")
                     history.forEach { appendLine(it) }
                     appendLine("FINAL SCREEN:")
@@ -158,10 +227,14 @@ object SparkAgentLoop {
             )
             val audit = extractJson(auditRaw)
             val badge = if (audit?.optBoolean("pass", false) == true) "PASS" else "FAIL"
-            return "[PRO $badge] ${audit?.optString("report").orEmpty().ifEmpty { verdict }}"
+            val result = "[PRO $badge] ${audit?.optString("report").orEmpty().ifEmpty { verdict }}"
+            onLog(result)
+            return result
         }
 
-        return "[FLASH] $verdict"
+        val result = "[FLASH] $verdict"
+        onLog(result)
+        return result
     }
 
     private fun extractJson(raw: String): JSONObject? {
