@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.spark.mobile"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.spark.mobile"
