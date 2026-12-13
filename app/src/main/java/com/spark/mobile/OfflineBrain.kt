@@ -30,18 +30,13 @@ object OfflineBrain {
         lock.withLock {
             check(loadedModelName != null) { "No offline GGUF model loaded." }
             val prompt = buildString {
-                append("<|im_start|>system
-")
-                append(system.trim())
-                append("
-<|im_end|>
-<|im_start|>user
-")
-                append(user.trim())
-                append("
-<|im_end|>
-<|im_start|>assistant
-")
+                appendLine("<|im_start|>system")
+                appendLine(system.trim())
+                appendLine("<|im_end|>")
+                appendLine("<|im_start|>user")
+                appendLine(user.trim())
+                appendLine("<|im_end|>")
+                appendLine("<|im_start|>assistant")
             }
             LlamaBridge.generate(prompt)
                 .substringBefore("<|im_end|>")
