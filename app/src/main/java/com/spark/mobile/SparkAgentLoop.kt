@@ -26,9 +26,11 @@ object SparkAgentLoop {
         if (proMode) {
             onLog("[PRO] Planning steps...")
             val rawPlan = OfflineBrain.chat(
-                "Return strict JSON: {"plan":["step 1","step 2"]}",
-                "Goal: $goal
-Write a 3-5 step Android UI plan."
+                """Return strict JSON: {"plan":["step 1","step 2"]}""",
+                buildString {
+                    appendLine("Goal: $goal")
+                    append("Write a 3-5 step Android UI plan.")
+                }
             )
             plan = extractJson(rawPlan)?.optJSONArray("plan")?.let { arr ->
                 (0 until arr.length()).joinToString(" -> ") { arr.optString(it) }
@@ -144,13 +146,14 @@ Write a 3-5 step Android UI plan."
             onLog("[PRO] Auditing final screen...")
             val finalSnap = svc.observeScreen()
             val auditRaw = OfflineBrain.chat(
-                "Return strict JSON: {"pass":true,"report":"1 sentence"}",
-                "GOAL: $goal
-HISTORY:
-${history.joinToString("
-")}
-FINAL SCREEN:
-${finalSnap.summary.take(1400)}"
+                """Return strict JSON: {"pass":true,"report":"1 sentence"}""",
+                buildString {
+                    appendLine("GOAL: $goal")
+                    appendLine("HISTORY:")
+                    history.forEach { appendLine(it) }
+                    appendLine("FINAL SCREEN:")
+                    append(finalSnap.summary.take(1400))
+                }
             )
             val audit = extractJson(auditRaw)
             val badge = if (audit?.optBoolean("pass", false) == true) "PASS" else "FAIL"
